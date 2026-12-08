@@ -557,8 +557,8 @@ const TYPE_DESC={
   lead:'Happening now — worth making contact.',
   intelligence:'Coming later — worth tracking.'
 };
-const LABEL={kept:'Kept', dropped:'Below threshold', expired:'Expired', 'no-keyword':'No keywords', empty:'Nothing received', error:'Error'};
-const COLOUR={kept:'var(--kept)', dropped:'var(--dropped)', expired:'var(--empty)', 'no-keyword':'var(--dropped)', empty:'var(--empty)', error:'var(--error)'};
+const LABEL={kept:'Kept', dropped:'Below threshold', expired:'Expired', 'no-keyword':'No keywords', filtered:'Filtered by rules', empty:'Nothing received', error:'Error'};
+const COLOUR={kept:'var(--kept)', dropped:'var(--dropped)', expired:'var(--empty)', 'no-keyword':'var(--dropped)', filtered:'var(--dropped)', empty:'var(--empty)', error:'var(--error)'};
 
 async function loadRecords(){
   try{
@@ -590,7 +590,7 @@ function renderAll(){
   // admin buckets
   const dropped = live.filter(r=>['dropped','expired'].includes(r.status||''));
   const keptAll = live.filter(isKept);   // Admin shows everything, starred included
-  const gate    = live.filter(r=>['no-keyword','empty','error'].includes(r.status||''));
+  const gate    = live.filter(r=>['no-keyword','filtered','empty','error'].includes(r.status||''));
   document.getElementById('cKept').textContent    = keptAll.length;
   document.getElementById('cDropped').textContent = dropped.length;
   document.getElementById('cGate').textContent    = gate.length;
@@ -603,7 +603,7 @@ let ADMIN_VIEW = 'kept';
 const ADMIN_NOTE = {
   kept:    'Passed the relevance threshold. These are the notices shown on the Opportunities page.',
   dropped: 'The AI read these and scored them below the threshold. Worth skimming if you think something was missed — lower the threshold if so.',
-  gate:    'Discarded before reaching the AI, so these cost nothing. Mostly page noise. If real tenders are landing here, add a keyword.'
+  gate:    'Discarded before reaching the AI, so these cost nothing: page noise, and email tenders with nothing in Coleago\'s field or that are only supply, works or equipment. If a real opportunity lands here, tell us so the rules can be loosened.'
 };
 
 function showAdmin(which){

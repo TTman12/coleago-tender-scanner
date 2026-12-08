@@ -324,6 +324,14 @@ export function splitIntoChunks(text, max = 1800, cap = 60) {
 
 // ---------------------------------------------------------------------------
 
+// Award / results emails list tenders that have already been won. Nothing to bid on,
+// so they are ignored entirely (no parsing, no tokens).
+// e.g. TendersInfo: "View Latest Tender Results - 68 Tenders Won by You & your Competitors"
+export const AWARD_SUBJECT = /tender results|tenders? won|won by you|contract awards?|\bawards?\b|\bawarded\b|award notice|winners?\b|attribution d|adjudicaci|adjudica[çc][ãa]o/i;
+export function isAwardEmail({ subject = '' } = {}) {
+  return AWARD_SUBJECT.test(String(subject));
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Use POST' });
 
@@ -384,13 +392,41 @@ export default async function handler(req, res) {
           source: String(it.source || 'Tender email').slice(0, 200),
           url: String(it.url || '').slice(0, 1000),
           deadline: String(it.deadline || '').slice(0, 50),
+          key: String(it.key || '').slice(0, 120),
           text: it.text.slice(0, 8000),
         }));
-      const outcomes = await Promise.all(items.map(judge));
+      // Expired tenders are dropped for free; the rest go through the cheap batch
+      // pre-screen, and only its survivors get the full (expensive) judgement.
+      const live = [], outcomes = [];
+      for (const it of items) {
+        const dl = it.deadline ? parseDeadline(it.deadline) : null;
+        if (dl && dl < now) outcomes.push({ id: it.id, expired: true }); else live.push(it);
+      }
+      const scr = live.length ? await send({
+        screen: live.map((it) => ({ id: it.id, source: it.source, url: it.url, text: it.text, dedupe_key: it.key })),
+      }) : { results: {} };
+      if (!scr || !scr.results) {
+        // Screen unavailable: fall back to judging each one (never lose a tender).
+        outcomes.push(...await Promise.all(live.map(judge)));
+      } else {
+        outcomes.push(...await Promise.all(live.map(async (it) => {
+          const sr = scr.results[it.id];
+          if (sr && !sr.pass) return { id: it.id, skipped: true, reason: sr.reason };
+          const r = await send({ source: it.source, url: it.url, changed_text: it.text, screened: true, fp: sr && sr.fp });
+          return { id: it.id, skipped: !!r.skipped, reason: r.reason || '', score: r.verdict ? r.verdict.score : undefined };
+        })));
+      }
       return res.status(200).json({
         received: true, processed: items.length,
-        expired: outcomes.filter((o) => o.expired).length, results: outcomes,
+        expired: outcomes.filter((o) => o.expired).length,
+        judged: outcomes.filter((o) => o.score !== undefined).length,
+        results: outcomes,
       });
+    }
+
+    if (isAwardEmail({ subject })) {
+      console.log('EMAIL-IN award/results email ignored | ' + subject);
+      return res.status(200).json({ received: true, skipped: true, kind: 'award', reason: 'award/results email ignored', total: 0, next: null });
     }
 
     // --- Turn the email into a list of items (one per tender, or pieces of text) ---
@@ -404,6 +440,8 @@ export default async function handler(req, res) {
       console.log('EMAIL-IN ' + provider + ' | tenders found: ' + tenders.length + ' | ' + subject);
       items = tenders.map((t) => ({
         id: t.id, source: provider, deadline: t.Deadline || '',
+        // The provider's own tender id: the same tender in two emails is judged once.
+        key: t.id ? provider + ':' + t.id : '',
         // TendersInfo links to the original notice, which is free to read.
         url: isTI ? (t.sourceUrl || '') : t.url,
         text: isTI ? tendersInfoToText(t) : tenderToText(t),

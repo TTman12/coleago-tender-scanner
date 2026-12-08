@@ -15,7 +15,9 @@
  */
 
 var PROCESSED_LABEL = 'processed';
-var CHUNK = 8;          // tenders judged per call (an email can hold 180+)
+// Same rule as the site's: emails about tenders already won are ignored.
+var AWARD_SUBJECT = /tender results|tenders? won|won by you|contract awards?|\bawards?\b|\bawarded\b|award notice|winners?\b|attribution d|adjudicaci|adjudica[çc][ãa]o/i;
+var CHUNK = 15;         // tenders per call: screened together in one cheap AI call
 var MAX_CALLS = 120;    // safety stop per email
 var TIME_BUDGET_MS = 4.5 * 60 * 1000; // Apps Script stops at 6 min; save progress before that
 
@@ -53,6 +55,11 @@ function processDevAidEmails() {
       var isGoogleNotice = /@(google|googlemail)\.com/i.test(from) && /forwarding|security alert/i.test(subject + body.slice(0, 300));
       if ((!body && !html) || /^Undeliverable:/i.test(subject) || isGoogleNotice) {
         console.log('Skipped: ' + subject + '  [plain ' + body.length + ' chars, html ' + html.length + ' chars, from ' + from + ', attachments ' + msg.getAttachments().length + ']');
+        return;
+      }
+      // Award / results emails (tenders already won) are of no use: label and move on.
+      if (AWARD_SUBJECT.test(subject)) {
+        console.log('Ignored (award/results email): ' + subject);
         return;
       }
       var ok = sendEmail_(appUrl, secret, subject, from, body, html, msg.getId(), startedAt);
@@ -117,7 +124,7 @@ function sendEmail_(appUrl, secret, subject, from, text, html, msgId, startedAt)
   var key = 'progress_' + msgId;
   var start = parseInt(props.getProperty(key) || '0', 10) || 0;
   if (start) console.log('  resuming from item ' + start);
-  var expired = 0;
+  var expired = 0, judgedFull = 0;
   for (var i = 0; i < MAX_CALLS && start < items.length; i++) {
     if (Date.now() - startedAt > TIME_BUDGET_MS) {
       console.log('  time budget reached at item ' + start + ' of ' + items.length + ', will continue on the next run');
@@ -126,12 +133,13 @@ function sendEmail_(appUrl, secret, subject, from, text, html, msgId, startedAt)
     var json = post_(appUrl, secret, { items: items.slice(start, start + CHUNK) });
     if (!json || json.reason === 'email-in error') return false;
     expired += json.expired || 0;
+    judgedFull = (judgedFull || 0) + (json.judged || 0);
     start += items.slice(start, start + CHUNK).length;
     props.setProperty(key, String(start));
   }
   if (start < items.length) return false;
   props.deleteProperty(key);
-  console.log('  -> done: ' + items.length + ' item(s) judged or checked, ' + expired + ' already expired');
+  console.log('  -> done: ' + items.length + ' item(s) checked, ' + expired + ' already expired, ' + judgedFull + ' passed the screen and were fully judged');
   return true;
 }
 

@@ -315,7 +315,13 @@ async function handleIngest(req, res) {
     preview: text.slice(0, 300), // what actually arrived, for verification
   };
 
-  if (!isTest) await bump({ received: 1 }, source);
+  // Batch pre-screen for tenders from alert emails (see handleScreen below).
+  if (Array.isArray(body.screen)) return handleScreen(res, body, settings, logAll);
+
+  // Items that already went through handleScreen skip the gate and repeat check.
+  const screened = body.screened === true;
+
+  if (!isTest && !screened) await bump({ received: 1 }, source);
 
   // --- nothing in the payload ---
   if (!text) {
@@ -347,7 +353,7 @@ async function handleIngest(req, res) {
   //     ("tor" must not match "regulator").
   const hasKeyword = list.some((k) => matchesTerm(hay, k));
 
-  const matched = list.length === 0 || nonLatin || !known || hasKeyword;
+  const matched = screened || list.length === 0 || nonLatin || !known || hasKeyword;
   if (!matched) {
     console.log('INGEST no-keyword |', source, url);
     if (!isTest) await bump({ gated: 1 });
@@ -357,8 +363,8 @@ async function handleIngest(req, res) {
 
   // --- REPEAT CHECK: has this exact notice already been through? ---
   // Runs before the AI, so repeats cost nothing.
-  const fp = fingerprint(source, text);
-  if (!isTest) {
+  const fp = (screened && body.fp) ? String(body.fp) : fingerprint(source, text);
+  if (!isTest && !screened) {
     // Explicitly binned before? Never show it again.
     try {
       const blocked = await redis(['HGET', 'coleago:blocked', fp]);
@@ -495,4 +501,164 @@ short rationale saying there was no notice in the change.`,
   }
 
   return res.status(200).json({ verdict, source, url });
+}
+
+
+// ============================================================================
+// PRE-SCREEN for tenders from alert emails (TendersInfo, DevelopmentAid, ...)
+//
+// Alert emails carry 100+ tenders a day and almost all are irrelevant, so
+// judging each one with the full prompt was most of the token bill. Each batch
+// now goes through three cheap steps, and only survivors get the full judge:
+//   1. Repeat check by the provider's tender id (free). Catches the same tender
+//      arriving again, or in both the Basic and the Premium email.
+//   2. Rules (free). Drops tenders with nothing in Coleago's field, and supply,
+//      works and equipment tenders with no advisory element.
+//   3. Quick screen (one AI call for the whole batch, short answers). Drops
+//      what is clearly outside Coleago's work.
+// Everything dropped is still logged (verification mode), so misses can be spotted.
+// ============================================================================
+
+// Something in Coleago's field.
+const FIELD_TERMS = ['spectrum', 'frequenc', 'auction', 'telecom', 'telecommunication', 'communications', 'broadband',
+  'fibre', 'fiber', 'ftth', 'fttx', '5g', '4g', 'lte', 'mobile', 'wireless', 'satellite', 'tower', 'towerco',
+  'ict', 'digital', 'connectivity', 'internet', 'interconnect', 'roaming', 'numbering', 'universal service',
+  'universal access', 'submarine cable', 'backbone', 'regulator', 'regulatory', 'regulation', 'mvno', 'operator',
+  'radio', 'licence', 'license', 'spectre', 'fréquence', 'frequence', 'télécom', 'numérique', 'numerique',
+  'haut débit', 'haut debit', 'espectro', 'frecuencia', 'telecomunica', 'banda ancha', 'conectividad',
+  'frequência', 'frequencia', 'banda larga', 'conectividade'];
+// Advisory, study or training work, which is what Coleago sells.
+const ADVISORY_TERMS = ['consult', 'advis', 'adviser', 'study', 'studies', 'expert', 'assessment', 'strateg',
+  'valuation', 'model', 'feasibility', 'technical assistance', 'capacity building', 'training', 'audit',
+  'due diligence', 'policy', 'regulat', 'auction', 'spectrum', 'roadmap', 'transaction', 'market analysis',
+  'benchmark', 'business plan', 'business case', 'review of', 'master plan', 'framework',
+  'conseil', 'étude', 'etude', 'expertise', 'évaluation', 'evaluation', 'formation', 'assistance technique',
+  'asesor', 'consultor', 'estudio', 'evaluación', 'capacitación', 'capacitacion', 'asistencia técnica',
+  'assessor', 'estudo', 'avaliação', 'avaliacao', 'capacitação'];
+// Goods, works and equipment: not Coleago's work unless there is also an advisory element.
+const GOODS_TERMS = ['supply', 'supplies', 'delivery of', 'purchase', 'procurement of', 'acquisition of', 'installation',
+  'construction', 'civil works', 'works for', 'rehabilitation', 'maintenance', 'repair', 'equipment', 'hardware',
+  'computers', 'laptops', 'printers', 'vehicles', 'furniture', 'printing', 'cctv', 'cabling', 'spare parts',
+  'materials', 'fourniture', 'travaux', 'acquisition de', 'achat', 'suministro', 'adquisición', 'adquisicion',
+  'obras', 'fornecimento', 'aquisição', 'aquisicao'];
+
+function ruleCheck(text) {
+  // Judge on the notice itself, not on the boilerplate note added for the AI.
+  const hay = String(text || '').replace(/\nNote: [\s\S]*$/, '').toLowerCase();
+  const field = FIELD_TERMS.some((k) => matchesTerm(hay, k));
+  if (!field) return { pass: false, reason: 'Nothing in Coleago\'s field (no telecoms, spectrum, digital or regulatory terms)' };
+  const advisory = ADVISORY_TERMS.some((k) => matchesTerm(hay, k));
+  const goods = GOODS_TERMS.some((k) => matchesTerm(hay, k));
+  if (goods && !advisory) return { pass: false, reason: 'Supply, works or equipment tender with no advisory element' };
+  return { pass: true };
+}
+
+async function handleScreen(res, body, settings, logAll) {
+  const items = body.screen.slice(0, 20)
+    .filter((it) => it && typeof it.text === 'string' && it.text.trim())
+    .map((it) => ({
+      id: String(it.id || '').slice(0, 100),
+      source: String(it.source || 'Tender email').slice(0, 200),
+      url: String(it.url || '').slice(0, 1000),
+      text: it.text.slice(0, 8000),
+      key: it.dedupe_key ? 'id:' + String(it.dedupe_key).toLowerCase().slice(0, 120) : '',
+    }));
+  const results = {};
+  const now = new Date().toISOString();
+  const title = (t) => String(t).split('\n')[0].slice(0, 200);
+  const baseOf = (it) => ({ source: it.source, url: it.url, savedAt: now, preview: it.text.slice(0, 300) });
+
+  // Steps 1 and 2: repeats and rules, all items in parallel.
+  const toScreen = [];
+  await Promise.all(items.map(async (it) => {
+    const fp = it.key || fingerprint(it.source, it.text);
+    await bump({ received: 1 }, it.source);
+    try {
+      if (await redis(['HGET', 'coleago:blocked', fp])) {
+        await bump({ repeats: 1 }, it.source);
+        results[it.id] = { pass: false, reason: 'previously removed' };
+        return;
+      }
+    } catch (e) { /* storage trouble must not block a real tender */ }
+    const seen = await checkSeen(fp);
+    if (seen.seen) {
+      await bump({ repeats: 1 }, it.source);
+      results[it.id] = { pass: false, reason: 'already seen' };
+      return;
+    }
+    const rule = ruleCheck(it.text);
+    if (!rule.pass) {
+      await bump({ gated: 1 }, it.source);
+      if (logAll) await record({ ...baseOf(it), status: 'filtered', title: title(it.text), rationale: rule.reason, fp });
+      results[it.id] = { pass: false, reason: 'rules: ' + rule.reason };
+      return;
+    }
+    toScreen.push({ ...it, fp });
+  }));
+
+  // Step 3: one short AI call for everything that is left.
+  if (toScreen.length) {
+    let scores = null, usage = {};
+    try {
+      const list = toScreen.map((it, i) =>
+        '#' + (i + 1) + '\n' + it.text.replace(/\nNote: [\s\S]*$/, '').slice(0, 1200)).join('\n\n');
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': process.env.ANTHROPIC_API_KEY,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: 'claude-haiku-4-5-20251001',
+          max_tokens: 60 + 40 * toScreen.length,
+          system: settings.profile + `
+
+QUICK SCREEN. You will get a numbered list of tender notices from procurement alert emails.
+Give each a quick relevance score from 0 to 100 using the scoring guide above, and a reason
+of at most eight English words. Be generous: anything that could plausibly be consultancy,
+advisory, study, modelling or training work in Coleago's areas scores at least 40, even if
+the summary is vague. Score below 30 only when it is clearly outside Coleago's work (goods,
+equipment, works, unrelated services or sectors) or its deadline has already passed.
+Reply with ONLY a JSON array covering every notice, for example:
+[{"i":1,"s":15,"r":"supply of office equipment"},{"i":2,"s":70,"r":"spectrum pricing study"}]`,
+          messages: [{ role: 'user', content: `Today's date is ${now.slice(0, 10)}.\n\n${list}` }],
+        }),
+      });
+      const data = await r.json();
+      if (data.error) throw new Error(data.error.message || 'Claude error');
+      usage = data.usage || {};
+      const raw = (data.content || []).map((c) => c.text || '').join('');
+      const arr = JSON.parse(raw.slice(raw.indexOf('['), raw.lastIndexOf(']') + 1));
+      scores = {};
+      for (const x of arr) if (x && x.i) scores[Number(x.i)] = { s: Number(x.s), r: String(x.r || '') };
+    } catch (e) {
+      // If the screen fails, let everything through to the full judge rather than lose tenders.
+      console.log('INGEST screen-failed |', String(e.message || e));
+    }
+    const min = Number(settings.screenMin || 30);
+    const inTok = Number(usage.input_tokens || 0), outTok = Number(usage.output_tokens || 0);
+    await Promise.all(toScreen.map(async (it, i) => {
+      const sc = scores && scores[i + 1];
+      // Spread the batch's tokens across its items so per-source costs stay right.
+      const share = (n) => Math.round(n / toScreen.length);
+      if (sc && sc.s < min) {
+        await bump({ judged: 1, in_tokens: share(inTok), out_tokens: share(outTok) }, it.source);
+        if (logAll) {
+          await record({
+            ...baseOf(it), status: 'dropped', title: title(it.text), score: sc.s, type: 'tender',
+            rationale: 'Quick screen: ' + sc.r, inTokens: share(inTok), outTokens: share(outTok), fp: it.fp,
+          });
+        }
+        results[it.id] = { pass: false, reason: 'screen ' + sc.s + ': ' + sc.r };
+      } else {
+        if (inTok) await bump({ in_tokens: share(inTok), out_tokens: share(outTok) }, it.source);
+        results[it.id] = { pass: true, fp: it.fp, screen: sc ? sc.s : null };
+      }
+    }));
+  }
+
+  const passed = Object.values(results).filter((r) => r.pass).length;
+  console.log('INGEST screen | ' + items.length + ' in, ' + passed + ' to the full judge');
+  return res.status(200).json({ screened: true, results });
 }
