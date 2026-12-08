@@ -365,90 +365,95 @@ export default async function handler(req, res) {
         body: JSON.stringify(payload),
       }).then((r) => r.json().catch(() => ({})));
 
-    // --- Tender alert (DevelopmentAid or TendersInfo): one judged item per tender ---
+    const now = new Date();
+    const judge = async (it) => {
+      const dl = it.deadline ? parseDeadline(it.deadline) : null;
+      if (dl && dl < now) return { id: it.id, expired: true };
+      const r = await send({ source: it.source, url: it.url || '', changed_text: it.text });
+      return { id: it.id, skipped: !!r.skipped, reason: r.reason || '', score: r.verdict ? r.verdict.score : undefined };
+    };
+
+    // --- Step 2 of the two-step protocol: judge items the caller already has ---
+    // Sending a 3 MB email again for every chunk of 8 tenders burned through the
+    // hosting plan's data-transfer allowance, so the caller now sends the email ONCE
+    // (prepare), keeps the small item list, and sends just the items to judge.
+    if (Array.isArray(body.items)) {
+      const items = body.items.slice(0, 20).filter((it) => it && typeof it.text === 'string' && it.text.trim())
+        .map((it) => ({
+          id: String(it.id || '').slice(0, 100),
+          source: String(it.source || 'Tender email').slice(0, 200),
+          url: String(it.url || '').slice(0, 1000),
+          deadline: String(it.deadline || '').slice(0, 50),
+          text: it.text.slice(0, 8000),
+        }));
+      const outcomes = await Promise.all(items.map(judge));
+      return res.status(200).json({
+        received: true, processed: items.length,
+        expired: outcomes.filter((o) => o.expired).length, results: outcomes,
+      });
+    }
+
+    // --- Turn the email into a list of items (one per tender, or pieces of text) ---
+    let kind, items, warning;
     const isTI = isTendersInfoEmail({ from, subject, text: content });
     const isDA = !isTI && isDevAidEmail({ from, subject, text: content });
     if (isTI || isDA) {
       const provider = isTI ? 'TendersInfo' : 'DevelopmentAid';
+      kind = provider.toLowerCase();
       const tenders = isTI ? parseTendersInfo(content) : parseDevAid(content);
-      if (!body.start) console.log('EMAIL-IN ' + provider + ' | tenders found: ' + tenders.length + ' | ' + subject);
-      const start = Math.max(0, parseInt(body.start, 10) || 0);
-      // An email can hold 180+ tenders, and a serverless call is time-limited, so the
-      // caller works through it in chunks: send the same email again with start=next.
-      const limit = Math.min(20, Math.max(1, parseInt(body.limit, 10) || 8));
-
-      if (tenders.length === 0) {
+      console.log('EMAIL-IN ' + provider + ' | tenders found: ' + tenders.length + ' | ' + subject);
+      items = tenders.map((t) => ({
+        id: t.id, source: provider, deadline: t.Deadline || '',
+        // TendersInfo links to the original notice, which is free to read.
+        url: isTI ? (t.sourceUrl || '') : t.url,
+        text: isTI ? tendersInfoToText(t) : tenderToText(t),
+      }));
+      if (items.length === 0) {
+        warning = 'no tenders parsed';
         // The format may have changed. Say so loudly rather than silently losing tenders.
-        if (start === 0) {
+        if (!body.start) {
           await send({
-            source: provider + ' (parser)',
-            url: '',
+            source: provider + ' (parser)', url: '',
             changed_text: 'PARSER WARNING: a ' + provider + ' email arrived but no tenders could be read from it. ' +
               'The email format may have changed. Subject: ' + subject,
           });
         }
-        return res.status(200).json({ received: true, kind: provider.toLowerCase(), total: 0, next: null, warning: 'no tenders parsed' });
       }
-
-      const now = new Date();
-      const chunk = tenders.slice(start, start + limit);
-      const outcomes = await Promise.all(chunk.map(async (t) => {
-        const dl = parseDeadline(isTI ? t.Deadline : t.Deadline);
-        if (dl && dl < now) return { id: t.id, expired: true };
-        const r = await send({
-          source: provider,
-          // TendersInfo links to the original notice, which is free to read.
-          url: isTI ? (t.sourceUrl || '') : t.url,
-          changed_text: isTI ? tendersInfoToText(t) : tenderToText(t),
-        });
-        return { id: t.id, skipped: !!r.skipped, reason: r.reason || '', score: r.verdict ? r.verdict.score : undefined };
+    } else {
+      // Any other email: still judged, in pieces, so nothing is cut off.
+      content = tidy(content);
+      if (!content && !subject) {
+        return res.status(200).json({ skipped: true, reason: 'nothing in the email' });
+      }
+      // Name the sender as the source, so the dashboard shows where it came from.
+      const senderName = String(from).replace(/<[^>]*>/g, '').replace(/["']/g, '').trim();
+      const domain = (String(from).match(/@([\w.-]+)/) || [])[1] || '';
+      const source = 'Tender email: ' + ((senderName || domain || 'Email') + (domain && senderName ? ' (' + domain + ')' : ''));
+      kind = 'other';
+      const chunks = splitIntoChunks((subject ? subject + '\n\n' : '') + content);
+      if (chunks.length > 1) console.log('EMAIL-IN unrecognised layout, judged in ' + chunks.length + ' pieces |', source, '|', subject);
+      items = chunks.map((piece, i) => ({
+        id: 'part-' + (i + 1), source, url: body.url || '', deadline: '',
+        text: (chunks.length > 1 ? '[Part ' + (i + 1) + ' of ' + chunks.length + ' of an email titled "' + subject + '"]\n\n' : '') + piece,
       }));
-
-      const nextStart = start + chunk.length;
-      return res.status(200).json({
-        received: true, kind: provider.toLowerCase(),
-        total: tenders.length, start, processed: chunk.length,
-        expired: outcomes.filter((o) => o.expired).length,
-        next: nextStart < tenders.length ? nextStart : null,
-        results: outcomes,
-      });
     }
 
-    // --- Any other email: still judged, in pieces, so nothing is cut off ---
-    content = tidy(content);
-    if (!content && !subject) {
-      return res.status(200).json({ skipped: true, reason: 'nothing in the email' });
+    // --- Step 1: hand the item list back; the caller sends them in small batches ---
+    if (body.prepare) {
+      return res.status(200).json({ received: true, kind, total: items.length, items, ...(warning ? { warning, next: null } : {}) });
     }
 
-    // Name the sender as the source, so the dashboard shows where it came from.
-    const senderName = String(from).replace(/<[^>]*>/g, '').replace(/["']/g, '').trim();
-    const domain = (String(from).match(/@([\w.-]+)/) || [])[1] || '';
-    const source = (senderName || domain || 'Email') + (domain && senderName ? ' (' + domain + ')' : '');
-
-    const chunks = splitIntoChunks((subject ? subject + '\n\n' : '') + content);
+    // --- Old one-step protocol (kept so an older intake script still works) ---
+    if (warning) return res.status(200).json({ received: true, kind, total: 0, next: null, warning });
     const start = Math.max(0, parseInt(body.start, 10) || 0);
     const limit = Math.min(20, Math.max(1, parseInt(body.limit, 10) || 8));
-    const slice = chunks.slice(start, start + limit);
-
-    // First piece only: flag that this layout has no dedicated parser yet.
-    if (start === 0 && chunks.length > 1) {
-      console.log('EMAIL-IN unrecognised layout, judged in ' + chunks.length + ' pieces |', source, '|', subject);
-    }
-
-    const outcomes = await Promise.all(slice.map(async (piece, idx) => {
-      const r = await send({
-        source: 'Tender email: ' + source,
-        url: body.url || '',
-        changed_text: (chunks.length > 1 ? '[Part ' + (start + idx + 1) + ' of ' + chunks.length + ' of an email titled "' + subject + '"]\n\n' : '') + piece,
-      });
-      return { skipped: !!r.skipped, reason: r.reason || '', score: r.verdict ? r.verdict.score : undefined };
-    }));
-
+    const slice = items.slice(start, start + limit);
+    const outcomes = await Promise.all(slice.map(judge));
     const nextStart = start + slice.length;
     return res.status(200).json({
-      received: true, kind: 'other', source,
-      total: chunks.length, start, processed: slice.length,
-      next: nextStart < chunks.length ? nextStart : null,
+      received: true, kind, total: items.length, start, processed: slice.length,
+      expired: outcomes.filter((o) => o.expired).length,
+      next: nextStart < items.length ? nextStart : null,
       results: outcomes,
     });
   } catch (e) {

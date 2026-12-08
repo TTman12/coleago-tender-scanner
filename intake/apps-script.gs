@@ -65,48 +65,74 @@ function processDevAidEmails() {
   });
 }
 
+function post_(appUrl, secret, payload) {
+  var res = UrlFetchApp.fetch(appUrl + '/api/email-in', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + secret },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) {
+    console.error('email-in returned ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300));
+    return null;
+  }
+  try { return JSON.parse(res.getContentText()); } catch (e) { return null; }
+}
+
+// Cut an HTML email down to what the reader needs (text and links). Alert emails are
+// mostly styling: this makes the one upload per email several times smaller.
+function slimHtml_(html) {
+  return String(html || '')
+    .replace(/<(style|script|head)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<img\b[^>]*>/gi, '')
+    .replace(/<([a-z][a-z0-9]*)\b([^>]*)>/gi, function (m, tag, attrs) {
+      var href = attrs.match(/\shref\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i);
+      return '<' + tag + (href ? ' href=' + href[1] : '') + '>';
+    })
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n');
+}
+
 function sendEmail_(appUrl, secret, subject, from, text, html, msgId, startedAt) {
-  // Big alerts (100s of tenders) take several runs: remember how far we got.
+  // The email is uploaded ONCE ("prepare"); the site sends back a small list of
+  // tenders, and only those are sent back in batches to be judged. (Re-sending the
+  // whole 3 MB email for every batch used up the hosting plan's transfer allowance.)
+  if (/tendersinfo\.net\/TenderDetail|developmentaid\.org\/tenders\/view/i.test(text)) html = '';
+  else html = slimHtml_(html);
+  var prep = post_(appUrl, secret, { subject: subject, from: from, text: text, html: html, prepare: true });
+  if (!prep) return false;
+  var items = prep.items || [];
+  console.log('  -> ' + (prep.kind || 'unknown') + ': ' + (prep.total !== undefined ? prep.total + ' item(s) found' : 'no count') +
+    (prep.warning ? ' | WARNING: ' + prep.warning : '') + (prep.reason ? ' | ' + prep.reason : '') +
+    '  [uploaded ' + Math.round((text.length + html.length) / 1024) + ' KB]');
+  // A recognised alert with nothing readable in it means the layout is not understood.
+  // Do not mark it processed, so it is retried once the reader is fixed.
+  if (prep.warning || prep.reason === 'email-in error') return false;
+  if (prep.skipped) return true;
+
+  // Big alerts (100s of tenders) can take more than one run: remember how far we got.
   var props = PropertiesService.getScriptProperties();
   var key = 'progress_' + msgId;
   var start = parseInt(props.getProperty(key) || '0', 10) || 0;
-  if (start) console.log('  resuming from tender ' + start);
-  for (var i = 0; i < MAX_CALLS; i++) {
+  if (start) console.log('  resuming from item ' + start);
+  var expired = 0;
+  for (var i = 0; i < MAX_CALLS && start < items.length; i++) {
     if (Date.now() - startedAt > TIME_BUDGET_MS) {
-      console.log('  time budget reached at tender ' + start + ', will continue on the next run');
+      console.log('  time budget reached at item ' + start + ' of ' + items.length + ', will continue on the next run');
       return false;
     }
-    var res = UrlFetchApp.fetch(appUrl + '/api/email-in', {
-      method: 'post',
-      contentType: 'application/json',
-      headers: { Authorization: 'Bearer ' + secret },
-      payload: JSON.stringify({ subject: subject, from: from, text: text, html: html, start: start, limit: CHUNK }),
-      muteHttpExceptions: true,
-    });
-    if (res.getResponseCode() !== 200) {
-      console.error('email-in returned ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300));
-      return false;
-    }
-    var json = {};
-    try { json = JSON.parse(res.getContentText()); } catch (e) { return false; }
-    // Say exactly what the site did, so the Execution log is proof.
-    if (start === 0) {
-      console.log('  -> ' + (json.kind || 'unknown') + ': ' + (json.total !== undefined ? json.total + ' item(s) found' : 'no count') +
-        (json.warning ? ' | WARNING: ' + json.warning : '') + (json.reason ? ' | ' + json.reason : ''));
-    }
-    // A recognised alert with nothing readable in it means the layout is not understood.
-    // Do not mark it processed, so it is retried once the reader is fixed.
-    if (json.warning || json.reason === 'email-in error') return false;
-    // No "next" means that was the last chunk.
-    if (json.next === null || json.next === undefined) {
-      console.log('  -> done: ' + (json.expired || 0) + ' expired in the last batch');
-      props.deleteProperty(key);
-      return true;
-    }
-    start = json.next;
+    var json = post_(appUrl, secret, { items: items.slice(start, start + CHUNK) });
+    if (!json || json.reason === 'email-in error') return false;
+    expired += json.expired || 0;
+    start += items.slice(start, start + CHUNK).length;
     props.setProperty(key, String(start));
   }
-  return false;
+  if (start < items.length) return false;
+  props.deleteProperty(key);
+  console.log('  -> done: ' + items.length + ' item(s) judged or checked, ' + expired + ' already expired');
+  return true;
 }
 
 function installTrigger() {
